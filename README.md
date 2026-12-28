@@ -38,6 +38,16 @@ run:
 gh secret set CHECK_TARGETS --repo josepharcillas/arcitools-status < targets.txt
 ```
 
+## Setup order
+
+1. Create the repo **public** and empty. It must be public: `check.yml` fetches the code with a plain
+   `git fetch` and no token, which fails on a private repo ("could not read Username").
+2. Set the `CHECK_TARGETS` secret (above).
+3. Push. Setting the secret first matters: a scheduled run with no secret exits 2, and that is a failed
+   run that sends an email.
+4. Run the workflow once by hand (Actions › check › Run workflow, or `gh workflow run check.yml`) and
+   check its summary.
+
 ## Adding a site
 
 1. Pick a cheap URL that needs no sign-in and gives a stable answer: `/healthz` if the site has one,
@@ -51,6 +61,9 @@ GitHub sends notifications for scheduled workflows to the user who last changed 
 workflow file ([docs](https://docs.github.com/en/actions/reference/workflows-and-actions/events-that-trigger-workflows#schedule)).
 To get an email only when a run fails, open GitHub › Settings › Notifications › System › Actions, choose
 Email, and tick "Only notify for failed workflows".
+
+A long outage sends one email per failed run, about 6 an hour. To silence it, disable the workflow in
+the Actions tab (check › ⋯ › Disable workflow) and enable it again once the site is back.
 
 ## The 60-day keepalive
 

@@ -112,6 +112,10 @@ echo "# bad targets"
 run "oops $base/code/200"
 check "missing codes exits 2" '[ $rc -eq 2 ]'
 check "error does not echo the line" '! leaks && [[ $out == *"line 1 is not"* ]]'
+run "ok $base/code/200 200
+noanswer http://127.0.0.1:$dead_port/ 200,000"
+check "000 as an expected code exits 2" '[ $rc -eq 2 ] && [[ $out == *"line 2 is not"* ]]'
+check "and does not echo the line" '! leaks'
 run "# only a comment"
 check "no targets exits 2" '[ $rc -eq 2 ]'
 run "x $base/code/200 200

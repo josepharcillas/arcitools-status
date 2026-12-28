@@ -4,7 +4,7 @@
 #
 # Targets come from the file given as $1, or else the CHECK_TARGETS variable: one per line,
 #   name url expected-codes        e.g.  sulit https://sulit.example.com/healthz 200
-# where expected-codes is comma-separated (200,302). Blank lines and lines starting with # are skipped.
+# where expected-codes is comma-separated (200,302); 000 (no answer) is never accepted. Blank lines and lines starting with # are skipped.
 #
 # Output names targets only by their short name: URLs and hosts never reach stdout or stderr (in
 # GitHub Actions they are also masked with ::add-mask::, so nothing else in the log shows them either).
@@ -36,7 +36,7 @@ while IFS= read -r line || [ -n "$line" ]; do
   [[ -z ${line//[[:space:]]/} || $line =~ ^[[:space:]]*# ]] && continue
   read -r name url want extra <<<"$line"
   # Never echo a bad line back: it holds the URL.
-  if [[ ! $name =~ ^[A-Za-z0-9._-]+$ || ! $url =~ ^https?://[^[:space:]]+$ || ! $want =~ ^[0-9]{3}(,[0-9]{3})*$ || -n $extra ]]; then
+  if [[ ! $name =~ ^[A-Za-z0-9._-]+$ || ! $url =~ ^https?://[^[:space:]]+$ || ! $want =~ ^[0-9]{3}(,[0-9]{3})*$ || ,$want, == *,000,* || -n $extra ]]; then
     echo "check.sh: target line $lineno is not 'name url expected-codes'" >&2
     exit 2
   fi

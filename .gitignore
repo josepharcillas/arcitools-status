@@ -1,1 +1,5 @@
+# Local target lists hold the real URLs; they belong in the CHECK_TARGETS secret only.
 targets.txt
+targets*.txt
+*.targets
+!targets.example
