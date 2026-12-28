@@ -1,0 +1,3 @@
+# One target per line: short-name url expected-codes (comma-separated, e.g. 200 or 200,302).
+# The real list is the CHECK_TARGETS repository secret; keep it out of this repo.
+sulit https://sulit.arcitools.com/healthz 200
