@@ -3,7 +3,9 @@
 # shellcheck disable=SC2016,SC2034
 # Tests check.sh against a local HTTP server. Run: bash check.test.sh
 # The server answers /code/<n> with status n, /flaky/<id> with 503 the first time and 200 after,
-# /slow with a 200 after 5 seconds, and /hits/<id> with how often /flaky/<id> was asked for.
+# /slow with a 200 after 5 seconds, /hits/<id> with how often /flaky/<id> was asked for, /file/<name>
+# with the file $tmp/www/<name> (404 if there is none), and /query/<name> with the query string the
+# last /file/<name> request had.
 set -uo pipefail
 cd "$(dirname "$0")" || exit 2
 
@@ -15,12 +17,25 @@ cleanup() {
 trap cleanup EXIT
 
 cat >"$tmp/server.py" <<'EOF'
-import http.server, sys, time
+import http.server, os, sys, time, urllib.parse
 hits = {}
+queries = {}
+www = sys.argv[1]
 class H(http.server.BaseHTTPRequestHandler):
+    def reply(self, body):
+        self.send_response(200); self.end_headers(); self.wfile.write(body)
     def do_GET(self):
-        parts = self.path.strip("/").split("/")
+        url = urllib.parse.urlsplit(self.path)
+        parts = url.path.strip("/").split("/")
         code = 404
+        if parts[0] == "file":
+            queries[parts[1]] = url.query
+            path = os.path.join(www, parts[1])
+            if os.path.isfile(path):
+                with open(path, "rb") as f:
+                    return self.reply(f.read())
+        if parts[0] == "query":
+            return self.reply(queries.get(parts[1], "").encode())
         if parts[0] == "code":
             code = int(parts[1])
         elif parts[0] == "flaky":
@@ -40,7 +55,8 @@ s = http.server.ThreadingHTTPServer(("127.0.0.1", 0), H)
 print(s.server_address[1], flush=True)
 s.serve_forever()
 EOF
-python3 -I "$tmp/server.py" >"$tmp/port" &
+mkdir "$tmp/www"
+python3 -I "$tmp/server.py" "$tmp/www" >"$tmp/port" &
 server_pid=$!
 for _ in $(seq 50); do [ -s "$tmp/port" ] && break; sleep 0.1; done
 port=$(cat "$tmp/port")
@@ -127,6 +143,127 @@ check "no file and no CHECK_TARGETS exits 2" '[ $rc -eq 2 ]'
 echo "# targets from CHECK_TARGETS"
 out=$(CHECK_TARGETS="env $base/code/200 200" CHECK_RETRY_DELAY=1 bash ./check.sh 2>&1); rc=$?
 check "reads the variable" '[ $rc -eq 0 ] && grep -q "^up    env " <<<"$out"'
+
+now=$(date +%s)
+stamp() { echo "$1" >"$tmp/www/$2"; }
+
+echo "# freshness: a recent heartbeat is up"
+stamp $((now - 3600)) fresh
+run "beat $base/file/fresh 200 26h"
+check "exits 0" '[ $rc -eq 0 ]'
+check "shows its age" 'grep -q "^up    beat  *200 (1h00m old)$" <<<"$out"'
+check "summary shows its age" 'grep -q "^| beat | up | 200 (1h00m old) |" <<<"$summary"'
+check "asked with a cache-busting query" '[[ $(curl -s "$base/query/fresh") =~ ^_=[0-9]+$ ]]'
+stamp $((now + 120)) ahead
+run "beat $base/file/ahead 200 26h"
+check "a clock a little ahead is up" '[ $rc -eq 0 ] && grep -q "^up    beat  *200 (0h00m old)$" <<<"$out"'
+
+echo "# freshness: a stale heartbeat is down"
+now=$(date +%s)
+stamp $((now - 27 * 3600)) stale
+GH=true run "beat $base/file/stale 200 26h
+site $base/code/200 200"
+check "exits 1" '[ $rc -eq 1 ]'
+check "says stale and how old" 'grep -q "^DOWN  beat  *200 (stale: 27h00m old) (after a retry)$" <<<"$out"'
+check "annotation has only name, code, age and time" \
+  'grep -qE "^::error title=beat is down::beat returned 200 \(stale: 27h00m old\) at [0-9-]+T[0-9:]+Z$" <<<"$out"'
+check "the other target is still up" 'grep -q "^up    site " <<<"$out"'
+check "no address outside the mask lines" '! leaks'
+stamp $((now - 26 * 3600 + 60)) edge
+run "beat $base/file/edge 200 26h"
+check "just under max-age is up" '[ $rc -eq 0 ]'
+stamp $((now - 90 * 60)) minutes
+run "beat $base/file/minutes 200 1h"
+check "max-age in hours, 90 minutes old, is down" '[ $rc -eq 1 ]'
+run "beat $base/file/minutes 200 2h"
+check "and with 2h is up" '[ $rc -eq 0 ]'
+run "beat $base/file/minutes 200 100m"
+check "max-age in minutes" '[ $rc -eq 0 ]'
+run "beat $base/file/minutes 200 1d"
+check "max-age in days" '[ $rc -eq 0 ]'
+
+echo "# freshness: no usable heartbeat is down"
+run "beat $base/file/nothing 200 26h"
+check "a missing file (404) exits 1" '[ $rc -eq 1 ] && grep -q "^DOWN  beat  *404 " <<<"$out"'
+echo "not a time" >"$tmp/www/garbled"
+run "beat $base/file/garbled 200 26h"
+check "a garbled body exits 1" '[ $rc -eq 1 ] && grep -q "^DOWN  beat  *200 (no timestamp)" <<<"$out"'
+: >"$tmp/www/empty"
+run "beat $base/file/empty 200 26h"
+check "an empty body exits 1" '[ $rc -eq 1 ] && grep -q "^DOWN  beat  *200 (no timestamp)" <<<"$out"'
+stamp $((now + 3600)) future
+run "beat $base/file/future 200 26h"
+check "a time an hour ahead exits 1" '[ $rc -eq 1 ] && grep -q "(timestamp in the future)" <<<"$out"'
+run "beat http://127.0.0.1:$dead_port/ 200 26h"
+check "no answer exits 1" '[ $rc -eq 1 ] && grep -q "^DOWN  beat  *000 (connection refused)" <<<"$out"'
+check "and does not leak the address" '! leaks'
+
+echo "# freshness: bad max-age"
+for bad_age in 26 0h 26x -1h 26h5 1234567d; do
+  run "beat $base/file/fresh 200 $bad_age"
+  check "max-age $bad_age exits 2" '[ $rc -eq 2 ] && [[ $out == *"line 1 is not"* ]]'
+done
+run "beat $base/file/fresh 200 26h extra"
+check "a fifth column exits 2" '[ $rc -eq 2 ]'
+
+echo "# publish-heartbeat.sh feeds the check"
+now=$(date +%s)
+state=$tmp/state
+mkdir "$state"
+echo "2027-01-02 13:21:00 sulit-20270102.dump" >"$state/offsite-last-ok"
+touch -d @$((now - 2 * 3600)) "$state/offsite-last-ok"
+pub() { pub_out=$(bash ./server/publish-heartbeat.sh "$@" 2>&1); pub_rc=$?; }
+pub "$state/offsite-last-ok" "$tmp/www/offsite"
+check "publishes the ok file's time" '[ $pub_rc -eq 0 ] && [ "$(cat "$tmp/www/offsite")" = $((now - 2 * 3600)) ]'
+check "and nothing else from the file" '! grep -q dump "$tmp/www/offsite"'
+check "readable by the web server" '[ "$(stat -c %a "$tmp/www/offsite")" = 644 ]'
+check "leaves no temp file" '[ "$(ls "$tmp/www" | grep -c offsite)" = 1 ]'
+run "offsite $base/file/offsite 200 26h"
+check "a 2h-old backup is up" '[ $rc -eq 0 ] && grep -q "^up    offsite  *200 (2h00m old)$" <<<"$out"'
+
+touch -d @$((now - 27 * 3600)) "$state/offsite-last-ok"
+pub "$state/offsite-last-ok" "$tmp/www/offsite"
+run "offsite $base/file/offsite 200 26h"
+check "a 27h-old backup is down" '[ $rc -eq 1 ] && grep -q "^DOWN  offsite  *200 (stale: 27h00m old)" <<<"$out"'
+
+touch -d @$((now - 60)) "$state/offsite-last-ok"
+pub "$state/offsite-last-ok" "$tmp/www/offsite"
+run "offsite $base/file/offsite 200 26h"
+check "a new backup brings it back up" '[ $rc -eq 0 ]'
+CHECK_NOW=$((now + 27 * 3600))
+out=$(CHECK_NOW=$CHECK_NOW CHECK_RETRY_DELAY=1 CHECK_TARGETS="offsite $base/file/offsite 200 26h" bash ./check.sh 2>&1); rc=$?
+unset CHECK_NOW
+check "if publishing stops, the last time goes stale" '[ $rc -eq 1 ] && [[ $out == *"(stale: 27h01m old)"* ]]'
+
+rm "$state/offsite-last-ok"
+pub "$state/offsite-last-ok" "$tmp/www/offsite"
+check "a missing ok file exits 1" '[ $pub_rc -eq 1 ]'
+check "and removes the published time" '[ ! -e "$tmp/www/offsite" ]'
+run "offsite $base/file/offsite 200 26h"
+check "so the check is down at once" '[ $rc -eq 1 ] && grep -q "^DOWN  offsite  *404 " <<<"$out"'
+
+: >"$state/offsite-last-ok"
+stamp $now offsite
+pub "$state/offsite-last-ok" "$tmp/www/offsite"
+check "an empty ok file exits 1 and unpublishes" '[ $pub_rc -eq 1 ] && [ ! -e "$tmp/www/offsite" ]'
+
+echo x >"$state/offsite-last-ok"
+chmod 000 "$state/offsite-last-ok"
+stamp $now offsite
+pub "$state/offsite-last-ok" "$tmp/www/offsite"
+if [ "$(id -u)" -eq 0 ]; then
+  echo "skip  an unreadable ok file (running as root, which reads it anyway)"
+else
+  check "an unreadable ok file exits 1 and unpublishes" '[ $pub_rc -eq 1 ] && [ ! -e "$tmp/www/offsite" ]'
+fi
+chmod 644 "$state/offsite-last-ok"
+mkdir "$state/dir"
+pub "$state/dir" "$tmp/www/offsite"
+check "a directory as the ok file exits 1" '[ $pub_rc -eq 1 ]'
+pub "$state/offsite-last-ok" "$tmp/nowhere/offsite"
+check "an unwritable destination exits 2" '[ $pub_rc -eq 2 ]'
+pub "$state/offsite-last-ok"
+check "one argument exits 2" '[ $pub_rc -eq 2 ]'
 
 echo "# the full URL never appears without masking"
 check "not in any run's stdout or stderr" '! grep -v "^::add-mask::" "$tmp/all-output" | grep -q "127\.0\.0\.1"'

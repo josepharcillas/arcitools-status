@@ -1,7 +1,8 @@
 # arcitools-status
 
-A GitHub Actions workflow that checks the arcitools sites every 10 minutes. When a site is down, the run
-fails, and GitHub emails about the failed run. There is no server and no third-party action: just
+A GitHub Actions workflow that checks the arcitools sites every 10 minutes. When a site is down, or a
+nightly job on the server hasn't succeeded for too long (see [Heartbeats](#heartbeats)), the run fails,
+and GitHub emails about the failed run. There is no server and no third-party action: just
 `check.sh` (bash and curl).
 
 - `check.sh` asks each target once, in parallel. A request gets 15 seconds. Any target that fails is
@@ -20,11 +21,12 @@ This repo is public, so the list of URLs is not in it. The list lives in the rep
 `CHECK_TARGETS`, one target per line:
 
 ```
-short-name url expected-codes
+short-name url expected-codes [max-age]
 ```
 
 `expected-codes` is comma-separated, for example `200` or `301,302`. Redirects are not followed, so a
-redirect counts by its own code. For an example, see `targets.example`.
+redirect counts by its own code. `max-age` is optional and turns the line into a heartbeat check (below).
+For an example, see `targets.example`.
 
 The log and the job summary name each site by its short name only. The workflow passes every URL and
 host to `::add-mask::`, and GitHub masks the secret itself too. A failure shows only the short name, the
@@ -54,6 +56,48 @@ gh secret set CHECK_TARGETS --repo josepharcillas/arcitools-status < targets.txt
    otherwise `/`. Find its code with `curl -s -o /dev/null -w '%{http_code}\n' https://site.example/healthz`.
 2. Add a line to your local `targets.txt`, then run `bash check.sh targets.txt` to see it pass.
 3. Set the secret again with the `gh secret set` command above. The next run picks it up.
+
+## Heartbeats
+
+Some failures don't take a site down: a nightly backup can stop working while every page still answers.
+For those, a job on the server publishes when it last succeeded, and a target with a `max-age` column
+(a number then `s`, `m`, `h` or `d`) checks it:
+
+```
+sulit-offsite https://arcitools.com/status/sulit-offsite 200 26h
+```
+
+The body must start with a Unix time in seconds. The target is down when the code is wrong, the body
+holds no time, the time is more than 5 minutes ahead, or it is older than `max-age`. The log shows the
+age only (`200 (stale: 27h05m old)`), never the body. check.sh adds a `_=<now>` query string to these
+URLs so a Cloudflare cache can't answer in the server's place.
+
+`server/publish-heartbeat.sh <ok-file> <published-file>` is the server side. Run from cron, it writes the
+modification time of the file a job touches on success into a file a web server serves. check.sh judges
+the age, so this covers a job that stops succeeding, a cron that stops running, and a server that is
+down. If the ok file is missing, empty or unreadable, the script deletes the published file, so the check
+gets a 404 and is down on its next run.
+
+### Sulit's off-site backup
+
+`/srv/arcitools/src/sulit/ops/sulit-backup-offsite.sh` runs from root's crontab at 03:05 on
+officedesktop (WSL distro `arcitools`) and writes `/var/lib/sulit-backup/offsite-last-ok` when an upload
+succeeds. It is published at `https://arcitools.com/status/sulit-offsite` by the `site` container, and a
+26-hour `max-age` gives a missed night a couple of hours' grace before it emails. Setup, as root in that
+distro:
+
+1. Copy the script: `install -m 755 server/publish-heartbeat.sh /srv/arcitools/ops/publish-heartbeat.sh`.
+2. Make the folder and publish once:
+   `install -d -m 755 /srv/arcitools/status-public && bash /srv/arcitools/ops/publish-heartbeat.sh
+   /var/lib/sulit-backup/offsite-last-ok /srv/arcitools/status-public/sulit-offsite`.
+3. Add to root's crontab:
+   `*/10 * * * * /usr/bin/bash /srv/arcitools/ops/publish-heartbeat.sh /var/lib/sulit-backup/offsite-last-ok /srv/arcitools/status-public/sulit-offsite`
+4. In `/srv/arcitools/docker-compose.yml`, give the `site` service
+   `volumes: ["./status-public:/usr/share/nginx/html/status:ro"]`, then `docker compose up -d site`.
+   Check: `curl -s https://arcitools.com/status/sulit-offsite` prints a Unix time.
+5. Add the target line above to `targets.txt`, run `bash check.sh targets.txt`, then set the secret again.
+
+Do step 5 last: until the file is served, the check is down.
 
 ## Where the emails go
 

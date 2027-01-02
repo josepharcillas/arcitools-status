@@ -1,3 +1,5 @@
-# One target per line: short-name url expected-codes (comma-separated, e.g. 200 or 200,302).
+# One target per line: short-name url expected-codes (comma-separated, e.g. 200 or 200,302) [max-age].
+# With max-age (e.g. 26h) the body must be a Unix time no older than that: see Heartbeats in the README.
 # The real list is the CHECK_TARGETS repository secret; keep it out of this repo.
 sulit https://sulit.arcitools.com/healthz 200
+sulit-offsite https://sulit.example.com/status/sulit-offsite 200 26h
